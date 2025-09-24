@@ -1,81 +1,88 @@
-// === OLED + LM35 (SH1106 + Adafruit) ===============================
-// Muestra temperatura del LM35 en Serial y en pantalla OLED
+/************************************************************
+ * PLANTILLA: ESP32 + LM35 (temperatura) → Adafruit IO
+ * 
+ * Este código lee el valor analógico del LM35, lo convierte
+ * a grados Celsius y lo publica en un feed de Adafruit IO.
+ ************************************************************/
 
-#include <SPI.h>
-#include <Wire.h>
-#include <Adafruit_GFX.h>
-#include <Adafruit_SH110X.h>
+#include <WiFi.h>                   // Librería WiFi para ESP32
+#include "Adafruit_MQTT.h"          // Librería MQTT
+#include "Adafruit_MQTT_Client.h"   // Cliente MQTT para Adafruit IO
 
-// ---- Config OLED (SH1106 I2C) ----
-#define I2C_ADDRESS   0x3C        // cámbialo a 0x3D si tu módulo lo requiere
-#define SCREEN_WIDTH  128
-#define SCREEN_HEIGHT 64
-#define OLED_RESET    -1
-Adafruit_SH1106G display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+/************** CONFIGURACIÓN Wi-Fi **************/
+#define WLAN_SSID     "....."       // Nombre de tu red WiFi
+#define WLAN_PASS     "....."   // Contraseña de tu red WiFi
 
-// ---- Config LM35 ----
-const int PIN_LM35 = A0;                 // Salida del LM35 a A0
-const unsigned long INTERVALO_MS = 1000; // Actualización cada 1 segundo
-unsigned long tAnterior = 0;
+/************** CONFIGURACIÓN Adafruit IO **************/
+#define AIO_SERVER      "io.adafruit.com"
+#define AIO_SERVERPORT  1883          // Usa 8883 para SSL
+#define AIO_USERNAME    "....."  // Tu usuario en Adafruit
+#define AIO_KEY         "....."           // Tu clave AIO
 
-// Si tu Arduino trabaja a 3.3 V, cambia VREF a 3.3
-const float VREF = 5.0;  // Referencia ADC (5.0 en la mayoría de Arduinos a 5 V)
+/************** CLIENTE MQTT **************/
+WiFiClient client;  
+Adafruit_MQTT_Client mqtt(&client, AIO_SERVER, AIO_SERVERPORT, AIO_USERNAME, AIO_KEY);
 
-void setup() {
-  Serial.begin(9600);
-  delay(100);
+/************** FEED DE PUBLICACIÓN **************/
+Adafruit_MQTT_Publish pubTemp = Adafruit_MQTT_Publish(&mqtt, AIO_USERNAME "/feeds/temperatura");
 
-  // ---- Inicializar OLED ----
-  display.begin(I2C_ADDRESS, true);
-  display.setContrast(255);   // Brillo (0–255)
-  display.clearDisplay();
-  display.setTextSize(1);
-  display.setTextColor(SH110X_WHITE);
+/************** PIN DEL LM35 **************/
+const int PIN_LM35 = 34; // ADC1 CH6 (solo lectura analógica en ESP32)
 
-  // Mensaje de arranque
-  display.setCursor(0, 0);
-  display.println(F("LM35 + OLED SH1106"));
-  display.println(F("Inicializando..."));
-  display.display();
-  delay(800);
-
-  // Cabecera en Serial
-  Serial.println(F("LM35 - Lectura simple (Temp en C)"));
+/************** CONFIGURACIÓN DEL ADC **************/
+void configADC() {
+  analogReadResolution(12); // Resolución de 12 bits → valores de 0 a 4095
+  analogSetPinAttenuation(PIN_LM35, ADC_11db); // Rango ~0..3.3 V
 }
 
+/************** FUNCIÓN: Leer temperatura **************/
+float leerTemperatura() {
+  uint16_t raw = analogRead(PIN_LM35);         // Leer valor crudo (0..4095)
+  float volt = (raw / 4095.0f) * 3.3f;         // Convertir a voltios
+  return volt * 100.0f;                        // LM35: 10mV/°C → multiplicar por 100
+}
+
+/************** FUNCIÓN: Conexión a MQTT **************/
+void MQTT_connect() {
+  if (mqtt.connected()) return;
+  Serial.print("Conectando a Adafruit IO... ");
+  int8_t ret;
+  uint8_t retries = 3;
+  while ((ret = mqtt.connect()) != 0) {
+    Serial.println(mqtt.connectErrorString(ret));
+    Serial.println("Reintento en 10 s...");
+    mqtt.disconnect();
+    delay(10000);
+    if (--retries == 0) while (1) delay(1); // Queda esperando reset
+  }
+  Serial.println("¡Conectado!");
+}
+
+/************** SETUP **************/
+void setup() {
+  Serial.begin(115200);
+  configADC();
+
+  Serial.print("Conectando a WiFi...");
+  WiFi.begin(WLAN_SSID, WLAN_PASS);
+  while (WiFi.status() != WL_CONNECTED) { delay(500); Serial.print("."); }
+  Serial.println("\nWiFi conectado");
+}
+
+/************** LOOP **************/
 void loop() {
-  unsigned long ahora = millis();
-  if (ahora - tAnterior >= INTERVALO_MS) {
-    tAnterior = ahora;
+  // Mantener conexión MQTT
+  MQTT_connect();
+  mqtt.processPackets(10000);
+  if (!mqtt.ping()) mqtt.disconnect();
 
-    // ---- Lectura LM35 ----
-    int lectura = analogRead(PIN_LM35);            // 0..1023
-    float voltaje = lectura * (VREF / 1023.0);     // en Volts
-    float tempC   = voltaje * 100.0;               // LM35: 10 mV/°C -> *100
-
-    // ---- Salida por Serial ----
-    Serial.print(F("Temperatura: "));
-    Serial.print(tempC, 2);
-    Serial.println(F(" °C"));
-
-    // (Opcional) imprime también el ADC y el voltaje
-    // Serial.print(F("ADC: ")); Serial.print(lectura);
-    // Serial.print(F("  | V: ")); Serial.println(voltaje, 3);
-
-    // ---- Mostrar en OLED ----
-    display.clearDisplay();        // Limpia antes de dibujar para evitar ghosting
-    display.setTextSize(1);
-    display.setCursor(0, 0);
-    display.println(F("LM35 - Lectura"));
-
-    display.setTextSize(2);        // Grande para la temperatura
-    display.setCursor(0, 42);
-    display.print(tempC, 1);
-    display.print((char)247);      // simbolo °
-    display.print(F("C"));
-
-    display.display();             // Refresca la pantalla
+  // Leer temperatura y publicar
+  float tempC = leerTemperatura();
+  if (pubTemp.publish(tempC)) {
+    Serial.printf("Temperatura enviada: %.2f °C\n", tempC);
+  } else {
+    Serial.println("Error al publicar temperatura");
   }
 
-  // Aquí puedes hacer otras tareas no bloqueantes
+  delay(2000); // Publicar cada 2 segundos
 }
